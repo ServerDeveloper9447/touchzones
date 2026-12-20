@@ -54,11 +54,11 @@ sudo install -m 755 touchzones /usr/local/bin/
 
 ## Quick Start
 
-1. Generate the default configuration file:
+1. Generate or update the default configuration file:
    ```bash
    touchzones init
    ```
-   This creates `~/.config/touchzones/touchzones.conf` (or inside `$XDG_CONFIG_HOME/touchzones/` if set).
+   This creates `~/.config/touchzones/touchzones.conf` (or inside `$XDG_CONFIG_HOME/touchzones/` if set). If the file already exists, `init` keeps your existing settings and only appends new options added in newer releases.
 
 2. Test it out in your terminal:
    ```bash
@@ -144,10 +144,14 @@ max_tap_move = 120   # Movement tolerance before a tap is cancelled
 max_double_tap_time = 0.30  # Max delay (in seconds) between taps for double tap
 
 # Slider commands
+# Mode per edge: "while_swiping" (repeats every step) or "after_swipe" (fires once on release)
+left_mode  = while_swiping
 left_up    = brightnessctl -q set 3%+
 left_down  = brightnessctl -q -n1 set 3%-
+right_mode = while_swiping
 right_up   = wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 2%+
 right_down = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-
+top_mode   = while_swiping
 top_right  = hyprctl dispatch workspace e+1
 top_left   = hyprctl dispatch workspace e-1
 
@@ -184,7 +188,9 @@ touchzones -c /path/to/custom.conf
 Usage: touchzones [options] [command]
 
 Commands:
-    init                        Creates a config file at ~/.config/touchzones/touchzones.conf
+    init                        Creates or updates the config file at ~/.config/touchzones/touchzones.conf
+    settings                    Opens config settings in zenity GUI or a terminal editor
+    update                      Checks for a new release on GitHub and updates the binary
 
 Options:
     -c, --config=path/to/file   Use an alternative config file.

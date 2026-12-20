@@ -3,10 +3,15 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -564,6 +569,372 @@ func TestEdgeTapDetectorSameZoneExpired(t *testing.T) {
 	}
 }
 
+func TestLoadConfigSwipeModesAndComments(t *testing.T) {
+	tempDir := t.TempDir()
+	cfgPath := filepath.Join(tempDir, "touchzones.conf")
+	content := `
+edge=0.10 # custom edge
+left_mode=after_swipe#no space comment
+right_mode = while_swiping # spaces and comment
+top_mode = after_swipe
+top_tap = notify-send "hello # world" # trailing comment
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0644); err != nil {
+		t.Fatalf("failed to write test config: %v", err)
+	}
 
+	if err := loadConfig(cfgPath); err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+
+	configMu.RLock()
+	defer configMu.RUnlock()
+
+	if edge != 0.10 {
+		t.Errorf("expected edge 0.10, got %f", edge)
+	}
+	if leftMode != ModeAfterSwipe {
+		t.Errorf("expected leftMode ModeAfterSwipe, got %v", leftMode)
+	}
+	if rightMode != ModeWhileSwiping {
+		t.Errorf("expected rightMode ModeWhileSwiping, got %v", rightMode)
+	}
+	if topMode != ModeAfterSwipe {
+		t.Errorf("expected topMode ModeAfterSwipe, got %v", topMode)
+	}
+	if !reflect.DeepEqual(cmdTopTap, []string{"notify-send", "hello # world"}) {
+		t.Errorf("unexpected cmdTopTap: %v", cmdTopTap)
+	}
+}
+
+func TestHandleAfterSwipe(t *testing.T) {
+	configMu.Lock()
+	leftMode = ModeAfterSwipe
+	rightMode = ModeWhileSwiping
+	topMode = ModeAfterSwipe
+	cmdLeftEdgeUp = []string{"left_up"}
+	cmdLeftEdgeDown = []string{"left_down"}
+	cmdRightEdgeUp = []string{"right_up"}
+	cmdRightEdgeDown = []string{"right_down"}
+	cmdTopEdgeLeft = []string{"playerctl", "previous"}
+	cmdTopEdgeRight = []string{"playerctl", "next"}
+	configMu.Unlock()
+
+	var fired [][]string
+	spawner := func(args []string) {
+		fired = append(fired, args)
+	}
+
+	// Top edge swipe right (positive acc >= stepH)
+	handleAfterSwipe(&Touch{zone: ZoneTop, acc: 150, swiped: true}, 50, 100, spawner)
+	// Top edge swipe left (negative acc <= -stepH)
+	handleAfterSwipe(&Touch{zone: ZoneTop, acc: -150, swiped: true}, 50, 100, spawner)
+	// Left edge swipe up (positive acc >= step)
+	handleAfterSwipe(&Touch{zone: ZoneLeft, acc: 80, swiped: true}, 50, 100, spawner)
+	// Left edge swipe down (negative acc <= -step)
+	handleAfterSwipe(&Touch{zone: ZoneLeft, acc: -80, swiped: true}, 50, 100, spawner)
+	// Right edge is ModeWhileSwiping -> should not fire on release
+	handleAfterSwipe(&Touch{zone: ZoneRight, acc: 80, swiped: true}, 50, 100, spawner)
+	// Cancelled swipe (acc < step) -> should not fire
+	handleAfterSwipe(&Touch{zone: ZoneTop, acc: 30, swiped: true}, 50, 100, spawner)
+	// Not swiped -> should not fire
+	handleAfterSwipe(&Touch{zone: ZoneTop, acc: 150, swiped: false}, 50, 100, spawner)
+	// Multi-touch cancelled (ZoneNone) -> should not fire
+	handleAfterSwipe(&Touch{zone: ZoneNone, acc: 150, swiped: true}, 50, 100, spawner)
+
+	expected := [][]string{
+		{"playerctl", "next"},
+		{"playerctl", "previous"},
+		{"left_up"},
+		{"left_down"},
+	}
+	if !reflect.DeepEqual(fired, expected) {
+		t.Fatalf("expected %v, got %v", expected, fired)
+	}
+}
+
+func TestInitConfig(t *testing.T) {
+	tempDir := t.TempDir()
+	cfgPath := filepath.Join(tempDir, "sub", "touchzones.conf")
+
+	// 1. Create new config when none exists
+	added, created, err := initConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("initConfig create failed: %v", err)
+	}
+	if !created || added != 0 {
+		t.Fatalf("expected created=true, added=0, got created=%v, added=%d", created, added)
+	}
+	gotBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("reading created config: %v", err)
+	}
+	if string(gotBytes) != defaultConfig {
+		t.Fatalf("created config does not match defaultConfig")
+	}
+
+	// 2. Existing partial config with out-of-order options, no spaces, inline comments, and empty values
+	partial := "# User custom config\n" +
+		"top_double_tap = notify-send \"top\"\n" +
+		"edge=0.12\n" +
+		"step = 0.05 # custom step\n" +
+		"tap_4 =\n" +
+		"# left_mode = after_swipe\n" // commented out -> should still be added!
+	if err := os.WriteFile(cfgPath, []byte(partial), 0644); err != nil {
+		t.Fatalf("writing partial config: %v", err)
+	}
+
+	added, created, err = initConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("initConfig update failed: %v", err)
+	}
+	if created || added == 0 {
+		t.Fatalf("expected created=false and added>0, got created=%v, added=%d", created, added)
+	}
+
+	updatedBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("reading updated config: %v", err)
+	}
+	updated := string(updatedBytes)
+
+	// Verify user lines are retained verbatim
+	if !strings.HasPrefix(updated, partial) {
+		t.Fatalf("existing user config was not retained verbatim:\ngot:\n%s", updated)
+	}
+
+	// Verify existing keys were NOT duplicated
+	if strings.Count(updated, "edge=") != 1 || strings.Contains(updated, "edge = 0.06") {
+		t.Errorf("existing 'edge' option should not be overwritten or duplicated:\n%s", updated)
+	}
+	if strings.Contains(updated, "step = 0.03") {
+		t.Errorf("existing 'step' option should not be duplicated:\n%s", updated)
+	}
+	if strings.Count(updated, "tap_4") != 1 {
+		t.Errorf("existing 'tap_4' option should not be duplicated:\n%s", updated)
+	}
+	if strings.Count(updated, "top_double_tap") != 1 {
+		t.Errorf("existing out-of-order 'top_double_tap' option should not be duplicated:\n%s", updated)
+	}
+
+	// Verify missing keys were added (including left_mode which was only commented out)
+	if !strings.Contains(updated, "\nleft_mode = while_swiping\n") {
+		t.Errorf("expected 'left_mode = while_swiping' to be added:\n%s", updated)
+	}
+
+	// 3. Running initConfig again should be a no-op
+	added2, created2, err := initConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("second initConfig failed: %v", err)
+	}
+	if created2 || added2 != 0 {
+		t.Fatalf("expected created=false, added=0 on second run, got created=%v, added=%d", created2, added2)
+	}
+	afterSecondBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("reading config after second run: %v", err)
+	}
+	if string(afterSecondBytes) != updated {
+		t.Fatalf("second initConfig modified the file unexpectedly")
+	}
+}
+
+func TestFindSettingsToolOrder(t *testing.T) {
+	makeLookPath := func(available map[string]string) func(string) (string, error) {
+		return func(name string) (string, error) {
+			if p, ok := available[name]; ok {
+				return p, nil
+			}
+			return "", os.ErrNotExist
+		}
+	}
+
+	// 1. zenity takes precedence over everything when a display is available
+	name, bin, ok := findSettingsTool(makeLookPath(map[string]string{
+		"nvim":   "/usr/bin/nvim",
+		"vim":    "/usr/bin/vim",
+		"zenity": "/usr/bin/zenity",
+	}), true)
+	if !ok || name != "zenity" || bin != "/usr/bin/zenity" {
+		t.Fatalf("expected zenity, got ok=%v name=%q bin=%q", ok, name, bin)
+	}
+
+	// 2. Without a display, zenity is skipped even if installed
+	name, _, ok = findSettingsTool(makeLookPath(map[string]string{
+		"vim":    "/usr/bin/vim",
+		"zenity": "/usr/bin/zenity",
+	}), false)
+	if !ok || name != "vim" {
+		t.Fatalf("expected vim when headless, got ok=%v name=%q", ok, name)
+	}
+
+	// 3. Without zenity: vim -> vi -> nano -> ed -> nvim
+	name, _, ok = findSettingsTool(makeLookPath(map[string]string{
+		"nvim": "/usr/bin/nvim",
+		"nano": "/usr/bin/nano",
+		"vi":   "/usr/bin/vi",
+	}), true)
+	if !ok || name != "vi" {
+		t.Fatalf("expected vi before nano/nvim, got ok=%v name=%q", ok, name)
+	}
+
+	// 4. Only nvim available
+	name, _, ok = findSettingsTool(makeLookPath(map[string]string{
+		"nvim": "/usr/bin/nvim",
+	}), true)
+	if !ok || name != "nvim" {
+		t.Fatalf("expected nvim, got ok=%v name=%q", ok, name)
+	}
+
+	// 5. None available
+	name, bin, ok = findSettingsTool(makeLookPath(map[string]string{}), true)
+	if ok || name != "" || bin != "" {
+		t.Fatalf("expected none found, got ok=%v name=%q bin=%q", ok, name, bin)
+	}
+}
+
+func TestReadAndUpdateConfigEntries(t *testing.T) {
+	tempDir := t.TempDir()
+	cfgPath := filepath.Join(tempDir, "touchzones.conf")
+	initial := "# Header\nedge=0.06 # comment\nleft_mode = while_swiping\ntap_4 =\n"
+	if err := os.WriteFile(cfgPath, []byte(initial), 0644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	entries, err := readConfigEntries(cfgPath)
+	if err != nil {
+		t.Fatalf("readConfigEntries failed: %v", err)
+	}
+	expected := []configEntry{
+		{key: "edge", value: "0.06"},
+		{key: "left_mode", value: "while_swiping"},
+		{key: "tap_4", value: ""},
+	}
+	if !reflect.DeepEqual(entries, expected) {
+		t.Fatalf("expected %v, got %v", expected, entries)
+	}
+
+	if err := updateConfigEntry(cfgPath, "left_mode", "after_swipe"); err != nil {
+		t.Fatalf("updateConfigEntry failed: %v", err)
+	}
+	if err := updateConfigEntry(cfgPath, "edge", ""); err != nil {
+		t.Fatalf("updateConfigEntry clear failed: %v", err)
+	}
+
+	updatedBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	updated := string(updatedBytes)
+	if !strings.HasPrefix(updated, "# Header\n") {
+		t.Errorf("header comment lost:\n%s", updated)
+	}
+	if !strings.Contains(updated, "left_mode = after_swipe\n") {
+		t.Errorf("left_mode not updated:\n%s", updated)
+	}
+	if !strings.Contains(updated, "edge =\n") {
+		t.Errorf("edge not cleared:\n%s", updated)
+	}
+}
+
+func TestIsNewerVersion(t *testing.T) {
+	tests := []struct {
+		latest  string
+		current string
+		want    bool
+	}{
+		{"v1.3.0", "1.2.0", true},
+		{"v1.2.1", "1.2.0", true},
+		{"v2.0.0", "1.9.9", true},
+		{"v1.2.0", "1.2.0", false},
+		{"1.2.0", "1.2.0", false},
+		{"v1.1.0", "1.2.0", false},
+		{"invalid", "1.2.0", false},
+		{"v1.3.0", "invalid", false},
+	}
+	for _, tt := range tests {
+		if got := isNewerVersion(tt.latest, tt.current); got != tt.want {
+			t.Errorf("isNewerVersion(%q, %q) = %v, want %v", tt.latest, tt.current, got, tt.want)
+		}
+	}
+}
+
+func TestParseChecksumsTxt(t *testing.T) {
+	body := "a4b0571b3c79fe8dd4b4847d31083bb9a69367055f142dda50ebf2482aa73b27  touchzones-linux-amd64\n" +
+		"bdca6354995afe88441670fee8da11a57bc4999a1541565cb789459378c054d9  touchzones-linux-arm64\n"
+
+	sum, ok := parseChecksumsTxt(body, "touchzones-linux-arm64")
+	if !ok || sum != "bdca6354995afe88441670fee8da11a57bc4999a1541565cb789459378c054d9" {
+		t.Fatalf("unexpected checksum parse result: ok=%v sum=%q", ok, sum)
+	}
+	if _, ok := parseChecksumsTxt(body, "touchzones-linux-386"); ok {
+		t.Fatalf("expected missing asset to return ok=false")
+	}
+}
+
+func TestResolveSHA256AndDownloadAndVerify(t *testing.T) {
+	payload := []byte("fake-touchzones-binary-content")
+	sumBytes := sha256.Sum256(payload)
+	validSum := hex.EncodeToString(sumBytes[:])
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bin":
+			_, _ = w.Write(payload)
+		case "/checksums.txt":
+			_, _ = w.Write([]byte(validSum + "  touchzones-linux-amd64\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// 1. Direct digest on asset
+	rel1 := githubRelease{
+		TagName: "v1.3.0",
+		Assets: []githubAsset{
+			{Name: "touchzones-linux-amd64", Digest: "sha256:" + validSum, BrowserDownloadURL: srv.URL + "/bin"},
+		},
+	}
+	gotSum, err := resolveExpectedSHA256(client, rel1, rel1.Assets[0])
+	if err != nil || gotSum != validSum {
+		t.Fatalf("resolveExpectedSHA256 digest failed: sum=%q err=%v", gotSum, err)
+	}
+
+	// 2. Fallback to checksums.txt when digest is empty
+	rel2 := githubRelease{
+		TagName: "v1.3.0",
+		Assets: []githubAsset{
+			{Name: "touchzones-linux-amd64", BrowserDownloadURL: srv.URL + "/bin"},
+			{Name: "checksums.txt", BrowserDownloadURL: srv.URL + "/checksums.txt"},
+		},
+	}
+	gotSum2, err := resolveExpectedSHA256(client, rel2, rel2.Assets[0])
+	if err != nil || gotSum2 != validSum {
+		t.Fatalf("resolveExpectedSHA256 checksums.txt failed: sum=%q err=%v", gotSum2, err)
+	}
+
+	// 3. Valid download & verify
+	tmpPath, err := downloadAndVerify(client, srv.URL+"/bin", validSum)
+	if err != nil {
+		t.Fatalf("downloadAndVerify failed: %v", err)
+	}
+	defer os.Remove(tmpPath)
+
+	info, err := os.Stat(tmpPath)
+	if err != nil {
+		t.Fatalf("stat failed: %v", err)
+	}
+	if info.Mode()&0111 == 0 {
+		t.Errorf("expected executable permission on %s, got %v", tmpPath, info.Mode())
+	}
+
+	// 4. Checksum mismatch must fail
+	if _, err := downloadAndVerify(client, srv.URL+"/bin", strings.Repeat("0", 64)); err == nil {
+		t.Fatalf("expected checksum mismatch error, got nil")
+	}
+}
 
 

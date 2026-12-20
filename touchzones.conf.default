@@ -8,10 +8,13 @@ max_tap_move = 120
 max_double_tap_time = 0.30
 
 # Sliders
+left_mode = while_swiping
 left_up = brightnessctl -q set 3%+
 left_down = brightnessctl -q -n1 set 3%-
+right_mode = while_swiping
 right_up = wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 2%+
 right_down = wpctl set-volume @DEFAULT_AUDIO_SINK@ 2%-
+top_mode = while_swiping
 top_right =
 top_left =
 
