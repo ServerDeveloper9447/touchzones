@@ -32,7 +32,7 @@ import (
 	"github.com/holoplot/go-evdev"
 )
 
-const version = "1.3.0"
+const version = "1.3.1"
 
 var (
 	configMu sync.RWMutex
@@ -121,6 +121,7 @@ var (
 	defaultConfig string
 
 	homeDir = cmp.Or(os.Getenv("XDG_CONFIG_HOME"), os.Getenv("HOME"))
+	configDir string
 )
 
 func getSingleTapCmd(zone Zone) []string {
@@ -670,15 +671,28 @@ func runSettings(configPath string) error {
 	}
 
 	if tool == "zenity" {
-		return runZenitySettings(binPath, configPath)
+		if err := runZenitySettings(binPath, configPath); err != nil {
+			return err
+		}
+	} else {
+		fmt.Println("Opening default text editor")
+		cmd := exec.Command(binPath, configPath)
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			return err
+		}
 	}
 
-	fmt.Println("Opening default text editor")
-	cmd := exec.Command(binPath, configPath)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	if pid, err := getRunningPID(configDir); err == nil {
+		if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
+			log.Printf("Warning: failed to send reload signal to PID %d: %v\n", pid, err)
+		} else {
+			fmt.Printf("Sent reload signal to touchzones (PID %d)\n", pid)
+		}
+	}
+	return nil
 }
 
 const latestReleaseURL = "https://api.github.com/repos/ServerDeveloper9447/touchzones/releases/latest"
@@ -1053,7 +1067,6 @@ func main() {
 		fmt.Println("$XDG_CONFIG_HOME and $HOME both are unset")
 		os.Exit(1)
 	}
-	var configDir string
 	if os.Getenv("XDG_CONFIG_HOME") != "" {
 		configDir = path.Join(homeDir, "touchzones")
 	} else {
