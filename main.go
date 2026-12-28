@@ -32,7 +32,7 @@ import (
 	"github.com/holoplot/go-evdev"
 )
 
-const version = "1.3.1"
+const version = "1.4.0"
 
 var (
 	configMu sync.RWMutex
@@ -512,189 +512,6 @@ func initConfig(configPath string) (added int, created bool, err error) {
 	return len(missingLines), false, nil
 }
 
-var settingsTools = []string{"zenity", "vim", "vi", "nano", "ed", "nvim"}
-
-func findSettingsTool(lookPath func(string) (string, error), hasDisplay bool) (name, binPath string, ok bool) {
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
-	for _, tool := range settingsTools {
-		if tool == "zenity" && !hasDisplay {
-			continue
-		}
-		if p, err := lookPath(tool); err == nil {
-			return tool, p, true
-		}
-	}
-	return "", "", false
-}
-
-type configEntry struct {
-	key   string
-	value string
-}
-
-func readConfigEntries(configPath string) ([]configEntry, error) {
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return nil, err
-	}
-	var entries []configEntry
-	scn := bufio.NewScanner(strings.NewReader(string(data)))
-	for scn.Scan() {
-		if key, val, ok := parseConfigLine(scn.Text()); ok {
-			entries = append(entries, configEntry{key: key, value: val})
-		}
-	}
-	return entries, scn.Err()
-}
-
-func updateConfigEntry(configPath, key, newValue string) error {
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		return err
-	}
-	lines := strings.Split(string(data), "\n")
-	updated := false
-	formatted := key + " ="
-	if newValue != "" {
-		formatted = fmt.Sprintf("%s = %s", key, newValue)
-	}
-	for i, line := range lines {
-		if k, _, ok := parseConfigLine(line); ok && k == key {
-			lines[i] = formatted
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		if len(lines) > 0 && lines[len(lines)-1] == "" {
-			lines[len(lines)-1] = formatted
-			lines = append(lines, "")
-		} else {
-			lines = append(lines, formatted)
-		}
-	}
-	return os.WriteFile(configPath, []byte(strings.Join(lines, "\n")), 0644)
-}
-
-func runZenitySettings(binPath, configPath string) error {
-	for {
-		entries, err := readConfigEntries(configPath)
-		if err != nil {
-			return fmt.Errorf("reading config: %w", err)
-		}
-
-		args := []string{
-			"--list",
-			"--title=touchzones Settings",
-			"--text=Select an option to edit. Click Cancel when done.",
-			"--column=Option",
-			"--column=Value",
-			"--width=650",
-			"--height=500",
-			"--",
-		}
-		valByKey := make(map[string]string, len(entries))
-		for _, e := range entries {
-			args = append(args, e.key, e.value)
-			valByKey[e.key] = e.value
-		}
-
-		out, err := exec.Command(binPath, args...).Output()
-		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-				return nil
-			}
-			return fmt.Errorf("running zenity: %w", err)
-		}
-
-		selectedKey := strings.TrimSpace(string(out))
-		if selectedKey == "" {
-			return nil
-		}
-
-		isModeKey := selectedKey == "left_mode" || selectedKey == "right_mode" || selectedKey == "top_mode"
-		var entryCmd *exec.Cmd
-		if isModeKey {
-			comboValues := "while_swiping|after_swipe"
-			if valByKey[selectedKey] == "after_swipe" {
-				comboValues = "after_swipe|while_swiping"
-			}
-			entryCmd = exec.Command(
-				binPath,
-				"--forms",
-				"--title=Edit "+selectedKey,
-				"--text=Select mode for "+selectedKey+":",
-				"--add-combo=Mode",
-				"--combo-values="+comboValues,
-			)
-		} else {
-			entryCmd = exec.Command(
-				binPath,
-				"--entry",
-				"--title=Edit "+selectedKey,
-				"--text=Enter value for "+selectedKey+":",
-				"--entry-text="+valByKey[selectedKey],
-			)
-		}
-		entryOut, err := entryCmd.Output()
-		if err != nil {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-				continue
-			}
-			return fmt.Errorf("running zenity entry: %w", err)
-		}
-
-		newVal := strings.TrimRight(string(entryOut), "\r\n")
-		if isModeKey && newVal == "" {
-			continue
-		}
-		if err := updateConfigEntry(configPath, selectedKey, newVal); err != nil {
-			return fmt.Errorf("saving config: %w", err)
-		}
-	}
-}
-
-func runSettings(configPath string) error {
-	if _, _, err := initConfig(configPath); err != nil {
-		return fmt.Errorf("preparing config: %w", err)
-	}
-
-	hasDisplay := os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != ""
-	tool, binPath, ok := findSettingsTool(exec.LookPath, hasDisplay)
-	if !ok {
-		fmt.Printf("No supported GUI tool or text editor found. Please edit the config file manually:\n%s\n", configPath)
-		return nil
-	}
-
-	if tool == "zenity" {
-		if err := runZenitySettings(binPath, configPath); err != nil {
-			return err
-		}
-	} else {
-		fmt.Println("Opening default text editor")
-		cmd := exec.Command(binPath, configPath)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			return err
-		}
-	}
-
-	if pid, err := getRunningPID(configDir); err == nil {
-		if err := syscall.Kill(pid, syscall.SIGHUP); err != nil {
-			log.Printf("Warning: failed to send reload signal to PID %d: %v\n", pid, err)
-		} else {
-			fmt.Printf("Sent reload signal to touchzones (PID %d)\n", pid)
-		}
-	}
-	return nil
-}
-
 const latestReleaseURL = "https://api.github.com/repos/ServerDeveloper9447/touchzones/releases/latest"
 
 type githubAsset struct {
@@ -1090,7 +907,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Usage: touchzones [options] [command]\n\nCommands:\n")
 		w := tabwriter.NewWriter(os.Stderr, 0, 0, 3, ' ', 0)
 		fmt.Fprintf(w, "    init\tCreates or updates the config file at ~/.config/touchzones/touchzones.conf\n")
-		fmt.Fprintf(w, "    settings\tOpens config settings in zenity GUI or a terminal editor\n")
+		fmt.Fprintf(w, "    settings\tOpens config settings in an interactive terminal UI\n")
 		fmt.Fprintf(w, "    update\tChecks for a new release on GitHub and updates the binary\n\n")
 		fmt.Fprintf(os.Stderr, "Options:\n")
 		fmt.Fprintf(w, "    -c, --config=path/to/file\tUse an alternative config file.\n")

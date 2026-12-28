@@ -189,7 +189,7 @@ Usage: touchzones [options] [command]
 
 Commands:
     init                        Creates or updates the config file at ~/.config/touchzones/touchzones.conf
-    settings                    Opens config settings in zenity GUI or a terminal editor
+    settings                    Opens config settings in an interactive terminal UI
     update                      Checks for a new release on GitHub and updates the binary
 
 Options:

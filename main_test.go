@@ -739,60 +739,6 @@ func TestInitConfig(t *testing.T) {
 	}
 }
 
-func TestFindSettingsToolOrder(t *testing.T) {
-	makeLookPath := func(available map[string]string) func(string) (string, error) {
-		return func(name string) (string, error) {
-			if p, ok := available[name]; ok {
-				return p, nil
-			}
-			return "", os.ErrNotExist
-		}
-	}
-
-	// 1. zenity takes precedence over everything when a display is available
-	name, bin, ok := findSettingsTool(makeLookPath(map[string]string{
-		"nvim":   "/usr/bin/nvim",
-		"vim":    "/usr/bin/vim",
-		"zenity": "/usr/bin/zenity",
-	}), true)
-	if !ok || name != "zenity" || bin != "/usr/bin/zenity" {
-		t.Fatalf("expected zenity, got ok=%v name=%q bin=%q", ok, name, bin)
-	}
-
-	// 2. Without a display, zenity is skipped even if installed
-	name, _, ok = findSettingsTool(makeLookPath(map[string]string{
-		"vim":    "/usr/bin/vim",
-		"zenity": "/usr/bin/zenity",
-	}), false)
-	if !ok || name != "vim" {
-		t.Fatalf("expected vim when headless, got ok=%v name=%q", ok, name)
-	}
-
-	// 3. Without zenity: vim -> vi -> nano -> ed -> nvim
-	name, _, ok = findSettingsTool(makeLookPath(map[string]string{
-		"nvim": "/usr/bin/nvim",
-		"nano": "/usr/bin/nano",
-		"vi":   "/usr/bin/vi",
-	}), true)
-	if !ok || name != "vi" {
-		t.Fatalf("expected vi before nano/nvim, got ok=%v name=%q", ok, name)
-	}
-
-	// 4. Only nvim available
-	name, _, ok = findSettingsTool(makeLookPath(map[string]string{
-		"nvim": "/usr/bin/nvim",
-	}), true)
-	if !ok || name != "nvim" {
-		t.Fatalf("expected nvim, got ok=%v name=%q", ok, name)
-	}
-
-	// 5. None available
-	name, bin, ok = findSettingsTool(makeLookPath(map[string]string{}), true)
-	if ok || name != "" || bin != "" {
-		t.Fatalf("expected none found, got ok=%v name=%q bin=%q", ok, name, bin)
-	}
-}
-
 func TestReadAndUpdateConfigEntries(t *testing.T) {
 	tempDir := t.TempDir()
 	cfgPath := filepath.Join(tempDir, "touchzones.conf")
